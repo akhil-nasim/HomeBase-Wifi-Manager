@@ -19,6 +19,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -156,6 +157,11 @@ class SessionExpired(Exception):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 class Router:
     def __init__(self):
         self.lock = threading.Lock()
@@ -164,6 +170,8 @@ class Router:
     def reset(self):
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        # Same session, but redirects are handed back to the browser untouched.
+        self.raw = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), _NoRedirect)
         self.logged_in = False
         self.home = None
         self.login_form = None
@@ -181,6 +189,29 @@ class Router:
         })
         with self.opener.open(req, timeout=timeout) as r:
             return r.geturl(), r.read().decode(ENCODING, "replace")
+
+    def proxy(self, method, path, body=None, ctype=None):
+        """Pass a browser request to the router with this session.
+
+        The dashboard loads router pages through this in a hidden frame and
+        presses the router's own buttons, so the router's scripts compute
+        every hidden field exactly as they do on the router's own site.
+        """
+        headers = {"User-Agent": "Mozilla/5.0 (Macintosh) wifi-manager", "Referer": ROUTER + path}
+        if ctype:
+            headers["Content-Type"] = ctype
+        req = urllib.request.Request(ROUTER + path, data=body, method=method, headers=headers)
+        try:
+            with self.raw.open(req, timeout=30) as r:
+                status, hdrs, data = r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            status, hdrs, data = e.code, e.headers, e.read()
+        location = hdrs.get("Location") or ""
+        if location.startswith(ROUTER):
+            location = location[len(ROUTER):] or "/"
+        if "login" in location.lower():
+            self.logged_in = False
+        return status, hdrs.get("Content-Type") or "application/octet-stream", location, data
 
     def get(self, path):
         final, html = self._request(path)
@@ -386,6 +417,31 @@ def speed_test():
     }
 
 
+# --------------------------------------------------------------------------- device names
+
+NAMES_FILE = HERE / "names.json"
+
+
+def load_names():
+    try:
+        return json.loads(NAMES_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_name(mac, name):
+    if not MAC_RE.fullmatch(mac.strip()):
+        raise ValueError("Not a MAC address.")
+    names = load_names()
+    name = name.strip()[:40]
+    if name:
+        names[norm_mac(mac)] = name
+    else:
+        names.pop(norm_mac(mac), None)
+    NAMES_FILE.write_text(json.dumps(names, indent=2), encoding="utf-8")
+    return names
+
+
 # --------------------------------------------------------------------------- web server
 
 router = Router()
@@ -406,14 +462,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _trusted(self):
+    def _trusted(self, proxied=False):
         """Refuse requests from other websites (CSRF / DNS rebinding)."""
         host = (self.headers.get("Host") or "").split(":")[0]
         if host not in ("localhost", "127.0.0.1"):
             return False
-        if self.command == "POST" and self.headers.get("X-Wifi-Manager") != "1":
-            return False
-        return True
+        if self.command != "POST":
+            return True
+        if not proxied:
+            return self.headers.get("X-Wifi-Manager") == "1"
+        # Router forms submitted inside the dashboard's frame can't add a
+        # header, so require that they come from this dashboard's own origin.
+        mine = (f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}")
+        origin = self.headers.get("Origin")
+        if origin:
+            return origin in mine
+        return (self.headers.get("Referer") or "").startswith(tuple(m + "/" for m in mine))
+
+    def _proxy(self):
+        if not self._trusted(proxied=True):
+            return self._send(403, {"error": "forbidden"})
+        body = None
+        if self.command == "POST":
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            status, ctype, location, data = router.proxy(
+                self.command, self.path, body, self.headers.get("Content-Type"))
+        except Exception as e:
+            return self._send(502, f"Router unreachable: {e}".encode(), "text/plain; charset=utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -442,12 +526,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/api/devices": self.devices,
             "/api/pages": lambda: router.pages,
             "/api/page": lambda: self.page(q.get("path", [""])[0]),
+            "/api/names": load_names,
         }
         if path.path in routes:
             return self._api(routes[path.path])
-        self._send(404, {"error": "not found"})
+        if path.path.startswith("/api/"):
+            return self._send(404, {"error": "not found"})
+        self._proxy()
 
     def do_POST(self):
+        if not self.path.startswith("/api/"):
+            return self._proxy()
         if not self._trusted():
             return self._send(403, {"error": "forbidden"})
         body = self._body()
@@ -457,6 +546,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/api/logout": lambda: (router.reset(), {"ok": True})[1],
             "/api/crawl": lambda: {"pages": len(router.crawl())},
             "/api/speedtest": speed_test,
+            "/api/names": lambda: save_name(body.get("mac", ""), body.get("name", "")),
         }
         if self.path in routes:
             return self._api(routes[self.path])
@@ -484,8 +574,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             entry["name"] = entry.get("name") or d["name"]
             entry["online"] = True
             entry["self"] = d.get("self", False)
+        names = load_names()
         for d in merged.values():
             d["private_mac"] = is_private_mac(d["mac"])
+            if d["mac"] in names:
+                d["name"] = names[d["mac"]]
+                d["named"] = True
         devs = sorted(merged.values(), key=lambda d: tuple(int(x) for x in (d.get("ip") or "999.0.0.0").split(".")))
         return {"devices": devs, "router_connected": router.logged_in,
                 "router_error": router_error, "scan_hint": scan_hint}

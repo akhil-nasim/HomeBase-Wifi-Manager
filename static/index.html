@@ -101,20 +101,46 @@
     <div id="speedErr" class="error"></div>
   </section>
 
+  <section class="wide" id="controls">
+    <h2>Wi-Fi controls <span id="busy" class="pill" hidden></span></h2>
+    <p class="muted" style="margin-top:0" id="controlsNote">Log in to the router to use these.</p>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px">
+      <div>
+        <h3 style="font-size:13px;margin:0 0 6px">Max devices on Wi-Fi</h3>
+        <p style="margin:0 0 8px">Now: <b id="limitNow">–</b></p>
+        <div class="row">
+          <input id="limitInput" type="number" min="1" max="32" placeholder="e.g. 8" style="width:110px">
+          <button id="limitSave" class="primary" disabled>Set limit</button>
+          <button id="limitOff" disabled>No limit</button>
+        </div>
+        <p class="muted" style="font-size:12px">Saving restarts the router's Wi-Fi, so everyone drops off for a few seconds.</p>
+      </div>
+      <div>
+        <h3 style="font-size:13px;margin:0 0 6px">Blocked devices <span class="muted" style="font-weight:400">(no internet, up to 16)</span></h3>
+        <div id="blockedList" class="muted">–</div>
+        <div class="row" style="margin-top:8px">
+          <input id="blockInput" placeholder="MAC address, e.g. ae:67:8c:c4:28:ea" style="flex:1">
+          <button id="blockBtn" disabled>Block</button>
+        </div>
+      </div>
+    </div>
+    <div id="controlsErr" class="error"></div>
+  </section>
+
   <section class="wide">
     <h2>Devices on your network <span id="devCount" class="pill"></span><span class="spacer"></span>
       <button id="devBtn">Refresh</button></h2>
     <p class="muted" id="devNote" style="margin-top:0">Scans your network. Log in to the router to also see names and which devices are on Wi-Fi.</p>
     <table>
-      <thead><tr><th>Name</th><th>IP address</th><th>MAC address</th><th>Seen by</th><th>Details</th></tr></thead>
-      <tbody id="devices"><tr><td colspan="5" class="muted">Press Refresh to scan.</td></tr></tbody>
+      <thead><tr><th>Name</th><th>IP address</th><th>MAC address</th><th>Seen by</th><th>Details</th><th></th></tr></thead>
+      <tbody id="devices"><tr><td colspan="6" class="muted">Press Refresh to scan.</td></tr></tbody>
     </table>
     <div id="devErr" class="error"></div>
   </section>
 
   <section class="wide">
     <h2>Router pages <span class="spacer"></span><span class="muted" style="font-weight:400;font-size:12px">read-only</span></h2>
-    <p class="muted" style="margin-top:0">Everything the router shows, read without changing anything. Blocking devices and client limits get added here once their router forms are checked.</p>
+    <p class="muted" style="margin-top:0">Everything the router shows, read without changing anything.</p>
     <div style="display:grid;grid-template-columns:260px 1fr;gap:16px">
       <div class="pages" id="pages"><span class="muted">Log in to list pages.</span></div>
       <div id="pageView" class="muted">Pick a page.</div>
@@ -142,7 +168,13 @@ function setLoggedIn(on, pages) {
   $("routerPill").textContent = on ? "Router: connected" : "Router: not connected";
   $("routerPill").className = "pill " + (on ? "ok" : "");
   if (pages !== undefined) $("pageCount").textContent = `${pages} router pages read.`;
-  if (on) loadPages(); else newCode();
+  routerOn = on;
+  ["limitSave", "limitOff", "blockBtn"].forEach(id => $(id).disabled = !on);
+  renderDevices();
+  $("controlsNote").textContent = on
+    ? "Changes go through the router's own pages and are checked afterwards."
+    : "Log in to the router to use these.";
+  if (on) { loadPages(); loadControls(); } else newCode();
 }
 
 async function newCode() {
@@ -201,18 +233,212 @@ async function loadDevices() {
       ? "From the router's tables plus a scan of your network."
       : "Network scan only. Log in to the router to also see names and which devices are on Wi-Fi.";
     $("devErr").textContent = [r.router_error, r.scan_hint].filter(Boolean).join("\n");
-    $("devices").innerHTML = r.devices.map(d => {
-      const seen = [d.self && "this Mac", d.wifi && "Wi-Fi", d.on_router && "router", d.online && "online now"].filter(Boolean);
-      const extra = Object.entries(d).filter(([k]) => !["mac","ip","name","sources","wifi","on_router","online","self","private_mac"].includes(k))
-        .map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>");
-      return `<tr><td>${esc(d.name) || '<span class=muted>Unknown</span>'}</td><td class=mono>${esc(d.ip)}</td>
-        <td class=mono>${esc(d.mac)}${d.private_mac ? ' <span class=tag title="This device hides its real MAC (private address)">private</span>' : ""}</td>
-        <td>${seen.map(s => `<span class=tag>${s}</span>`).join("")}</td><td class=muted>${extra}</td></tr>`;
-    }).join("") || '<tr><td colspan=5 class=muted>No devices found.</td></tr>';
+    lastDevices = r.devices;
+    renderDevices();
   } catch (e) { $("devErr").textContent = e.message; }
   $("devBtn").disabled = false; $("devBtn").textContent = "Refresh";
 }
+let lastDevices = [], blocked = [], routerOn = false;
+function renderDevices() {
+  const hidden = ["mac","ip","name","named","sources","wifi","on_router","online","self","private_mac"];
+  const shown = lastDevices.concat(blocked.filter(m => !lastDevices.some(d => d.mac === m))
+    .map(m => ({mac: m, name: "", sources: [], offline: true})));
+  $("devices").innerHTML = shown.map(d => {
+    const isBlocked = blocked.includes(d.mac);
+    const seen = [d.self && "this Mac", d.wifi && "Wi-Fi", d.on_router && "router", d.online && "online now",
+                  isBlocked && "blocked"].filter(Boolean);
+    const extra = Object.entries(d).filter(([k]) => !hidden.includes(k) && k !== "offline")
+      .map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>");
+    const actions = d.self ? "" :
+      `<button data-rename="${esc(d.mac)}">Rename</button> ` +
+      (routerOn ? `<button data-${isBlocked ? "unblock" : "block"}="${esc(d.mac)}">${isBlocked ? "Unblock" : "Block"}</button>` : "");
+    return `<tr><td>${esc(d.name) || '<span class=muted>Unknown</span>'}</td><td class=mono>${esc(d.ip)}</td>
+      <td class=mono>${esc(d.mac)}${d.private_mac ? ' <span class=tag title="This device hides its real MAC (private address)">private</span>' : ""}</td>
+      <td>${seen.map(s => `<span class=tag${s === "blocked" ? ' style="color:var(--bad)"' : ""}>${s}</span>`).join("")}</td>
+      <td class=muted>${extra}</td><td style="white-space:nowrap">${actions}</td></tr>`;
+  }).join("") || '<tr><td colspan=6 class=muted>No devices found.</td></tr>';
+  $("devices").querySelectorAll("[data-rename]").forEach(b => b.onclick = () => renameDevice(b.dataset.rename));
+  $("devices").querySelectorAll("[data-block]").forEach(b => b.onclick = () => blockDevice(b.dataset.block));
+  $("devices").querySelectorAll("[data-unblock]").forEach(b => b.onclick = () => unblockDevice(b.dataset.unblock));
+}
 $("devBtn").onclick = loadDevices;
+
+async function renameDevice(mac) {
+  const d = lastDevices.find(x => x.mac === mac);
+  const name = prompt(`Name for ${mac} (leave empty to clear):`, d?.name || "");
+  if (name === null) return;
+  try { await api("/api/names", {mac, name}); loadDevices(); }
+  catch (e) { $("devErr").textContent = e.message; }
+}
+
+// ---- drive the router's own pages in a hidden frame
+// The router's scripts fill in hidden fields when its buttons are pressed, so
+// HomeBase loads the real page, changes only the field you asked for and
+// presses the router's own button. Then it reloads the page to check.
+const FILTER_PAGE = "/secu_macfilter_src_en.asp", FILTER_ADD = "/secu_macfilter_src_add_en.asp";
+const WLAN_PAGE = "/wlbasic_en.asp";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const normMac = m => String(m).trim().toLowerCase().split(/[:-]/).map(p => p.padStart(2, "0")).join(":");
+const MAC_OK = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+let queue = Promise.resolve();
+function routerTask(label, fn) {
+  const run = async () => {
+    $("busy").hidden = false; $("busy").textContent = label; $("controlsErr").textContent = "";
+    try { return await fn(); }
+    catch (e) { $("controlsErr").textContent = e.message; throw e; }
+    finally { $("busy").hidden = true; }
+  };
+  const p = queue.then(run, run);
+  queue = p.catch(() => {});
+  return p;
+}
+function nextLoad(fr, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { fr.removeEventListener("load", on); reject(new Error("The router didn't answer in time.")); }, ms);
+    function on() {
+      clearTimeout(timer); fr.removeEventListener("load", on);
+      const w = fr.contentWindow;
+      let path = ""; try { path = w.location.pathname; } catch (e) {}
+      if (/login/i.test(path)) { routerOn = false; setLoggedIn(false); return reject(new Error("The router logged HomeBase out. Log in again.")); }
+      w.__alerts = []; w.alert = m => w.__alerts.push(String(m)); w.confirm = () => true;
+      resolve(w);
+    }
+    fr.addEventListener("load", on);
+  });
+}
+async function openFrame(path) {
+  const fr = document.createElement("iframe");
+  fr.sandbox = "allow-scripts allow-same-origin allow-forms";
+  fr.style.cssText = "position:absolute;left:-10000px;top:0;width:900px;height:700px;visibility:hidden";
+  document.body.appendChild(fr);
+  const loaded = nextLoad(fr, 20000);
+  fr.src = path;
+  try { return {fr, w: await loaded}; } catch (e) { fr.remove(); throw e; }
+}
+// Press a router button and wait for the page it leads to.
+async function press(frame, action, ms = 30000) {
+  const loaded = nextLoad(frame.fr, ms);
+  loaded.catch(() => {});
+  action(frame.w);
+  if (frame.w.__alerts.length) { frame.fr.remove(); throw new Error("The router said: " + frame.w.__alerts.join(" ")); }
+  try { await loaded; } finally { frame.fr.remove(); }
+}
+async function withPage(path, fn) {
+  const frame = await openFrame(path);
+  try { return await fn(frame.w, frame); } finally { frame.fr.remove(); }
+}
+
+const readFilter = () => withPage(FILTER_PAGE, w => ({
+  enabled: !!w.cgi.macFilterEnble, whitelist: !!w.cgi.excludeMode,
+  rules: Array.from(w.rules || []).map(r => normMac(r.mac)),
+}));
+const readLimit = () => withPage(WLAN_PAGE, w => {
+  const f = w.document.wlanSetup;
+  return {enabled: f.wl_limitstanum.value === "1", max: f.wl_stanum.value};
+});
+
+async function applyBlackList() {
+  const frame = await openFrame(FILTER_PAGE);
+  const f = frame.w.document.forms[0];
+  Array.from(f.macFilterEnble).forEach(r => r.checked = r.value === "on");
+  Array.from(f.excludeMode).forEach(r => { r.disabled = false; r.checked = r.value === "off"; });
+  await press(frame, w => w.btnApply());
+}
+
+function blockDevice(mac) {
+  mac = normMac(mac);
+  if (!MAC_OK.test(mac)) { $("controlsErr").textContent = "That isn't a MAC address."; return; }
+  const d = lastDevices.find(x => x.mac === mac);
+  const label = d?.name || mac;
+  if (!confirm(`Block ${label}?\n\nIt will lose internet access until you unblock it.\n` +
+               `Don't block the device you're using now, or you'll cut yourself off.`)) return;
+  return routerTask("Blocking…", async () => {
+    let s = await readFilter();
+    if (s.whitelist) throw new Error("The router's MAC filter is in White List mode. HomeBase won't change that, " +
+      "because one wrong step there cuts off every device. Switch it to Black List on the router first.");
+    if (!s.rules.includes(mac)) {
+      if (s.rules.length >= 16) throw new Error("The router can block at most 16 devices. Unblock one first.");
+      if (!s.enabled) {
+        const frame = await openFrame(FILTER_PAGE);
+        Array.from(frame.w.document.forms[0].macFilterEnble).forEach(r => r.checked = r.value === "on");
+        await press(frame, w => w.on_action("sw"));
+      }
+      const frame = await openFrame(FILTER_ADD);
+      const dashed = mac.replace(/:/g, "-");
+      const ok = v => typeof frame.w.sji_checkmac !== "function" || frame.w.sji_checkmac(v);
+      frame.w.document.forms[0].mac.value = ok(dashed) || !ok(mac) ? dashed : mac;
+      await press(frame, w => w.btnApply());
+    }
+    await applyBlackList();
+    s = await readFilter();
+    if (!s.enabled || !s.rules.includes(mac)) throw new Error("The router didn't keep the block. Check Security → MAC Filter on the router.");
+    showFilter(s);
+  });
+}
+
+function unblockDevice(mac) {
+  mac = normMac(mac);
+  return routerTask("Unblocking…", async () => {
+    const frame = await openFrame(FILTER_PAGE);
+    const rules = Array.from(frame.w.rules || []);
+    const idx = rules.findIndex(r => normMac(r.mac) === mac);
+    if (idx < 0) { frame.fr.remove(); return showFilter(await readFilter()); }
+    rules.forEach((r, i) => r.select = i === idx);
+    await press(frame, w => w.removeClick());
+    await applyBlackList();
+    const s = await readFilter();
+    if (s.rules.includes(mac)) throw new Error("The router still lists that device as blocked.");
+    showFilter(s);
+  });
+}
+
+function showFilter(s) {
+  blocked = s.rules;
+  const names = Object.fromEntries(lastDevices.map(d => [d.mac, d.name]));
+  $("blockedList").innerHTML = s.rules.length
+    ? s.rules.map(m => `<div class=row style="align-items:center;margin:4px 0"><span style="flex:1">${esc(names[m] || "")}
+        <span class=mono>${esc(m)}</span></span><button data-unblock="${esc(m)}">Unblock</button></div>`).join("")
+    : '<span class=muted>Nobody is blocked.</span>';
+  $("blockedList").querySelectorAll("[data-unblock]").forEach(b => b.onclick = () => unblockDevice(b.dataset.unblock));
+  renderDevices();
+}
+function showLimit(s) {
+  $("limitNow").textContent = s.enabled ? `${s.max} devices` : "no limit";
+  if (s.enabled) $("limitInput").value = s.max;
+}
+
+async function setLimit(n) {
+  return routerTask(n ? "Setting limit…" : "Removing limit…", async () => {
+    const frame = await openFrame(WLAN_PAGE);
+    const f = frame.w.document.wlanSetup;
+    f.wl_limitstanum.value = n ? "1" : "0";
+    frame.w.updateWlstanum();
+    if (n) f.wl_stanum.value = String(n);
+    // The router restarts its Wi-Fi here; this Mac may drop off for a moment.
+    try { await press(frame, () => f.save.click(), 45000); } catch (e) { if (frame.w.__alerts.length) throw e; }
+    let s;
+    for (let i = 0; i < 12 && !s; i++) { try { s = await readLimit(); } catch (e) { await sleep(5000); } }
+    if (!s) throw new Error("Couldn't reach the router after saving. Wait for Wi-Fi to come back, then refresh.");
+    showLimit(s);
+    if (s.enabled !== !!n || (n && String(s.max) !== String(n))) throw new Error("The router didn't keep the new limit.");
+  });
+}
+$("limitSave").onclick = () => {
+  const n = parseInt($("limitInput").value, 10);
+  if (!(n >= 1 && n <= 32)) { $("controlsErr").textContent = "Pick a number from 1 to 32."; return; }
+  if (confirm(`Allow at most ${n} devices on Wi-Fi?\n\nThe router's Wi-Fi restarts, so everyone drops off for a few seconds.`)) setLimit(n);
+};
+$("limitOff").onclick = () => {
+  if (confirm("Remove the device limit?\n\nThe router's Wi-Fi restarts for a few seconds.")) setLimit(0);
+};
+$("blockBtn").onclick = () => blockDevice($("blockInput").value);
+
+async function loadControls() {
+  routerOn = true;
+  try {
+    await routerTask("Reading router…", async () => { showLimit(await readLimit()); showFilter(await readFilter()); });
+  } catch (e) {}
+}
 
 // ---- router pages
 async function loadPages() {

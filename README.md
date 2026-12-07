@@ -17,10 +17,10 @@ Then open http://localhost:8765.
 - **Router login**: the same username, password and verification code as the router's own page. The password is never saved. The router allows one admin at a time, so log out on your phone first.
 - **Devices**: every device on your network, with names and Wi-Fi status from the router's tables once you're logged in. Devices with a randomized MAC address are tagged "private".
 - **Speed**: runs Apple's `networkQuality` test and keeps your last 30 results.
+- **Wi-Fi controls**: set the most devices allowed on Wi-Fi, and block or unblock devices (blocked devices lose internet access; the router holds up to 16). Each change goes through the router's own page: HomeBase loads it in a hidden frame, changes only that field, presses the router's own button, then reloads the page to check the change stuck. It refuses to touch the MAC filter's White List mode, where one wrong step cuts off every device.
+- **Names**: rename any device; names are kept in `names.json` on this Mac.
 - **Router pages**: read-only view of everything the router shows.
 
-Blocking devices and Wi-Fi client limits come next. They get added after the router's own forms are checked, because this firmware fills most settings in with JavaScript, and re-sending a form blindly could overwrite them.
-
-On first login the app saves copies of the router's pages in `dumps/` (ignored by git, since they hold your Wi-Fi and ISP settings).
+On first login the app saves copies of the router's pages in `dumps/`. Those and `names.json` are ignored by git, since they hold your Wi-Fi and ISP settings.
 
 If the device list shows only this Mac, macOS is hiding the network from the app. Allow Terminal (or Python) under System Settings → Privacy & Security → Local Network, then restart the app.

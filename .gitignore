@@ -1,4 +1,5 @@
-# Copies of router pages (they contain your Wi-Fi and ISP settings) and your device names.
+# Copies of router pages (they contain your Wi-Fi and ISP settings), device names and speed history.
 dumps/
 __pycache__/
 names.json
+speed_history.json

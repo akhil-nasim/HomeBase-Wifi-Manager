@@ -563,6 +563,40 @@ def speed_test():
     }
 
 
+# --------------------------------------------------------------------------- speed history
+
+HISTORY_FILE = HERE / "speed_history.json"
+HISTORY_KEEP = 500
+
+
+def load_history():
+    try:
+        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def _save_history(items):
+    items = sorted({int(r["time"]): r for r in items if isinstance(r.get("time"), (int, float))}.values(),
+                   key=lambda r: r["time"])[-HISTORY_KEEP:]
+    HISTORY_FILE.write_text(json.dumps(items, indent=1), encoding="utf-8")
+    return items
+
+
+def run_and_record_speed_test():
+    result = speed_test()
+    _save_history(load_history() + [result])
+    return result
+
+
+def import_history(items):
+    """Merge results kept by older versions in the browser."""
+    keys = ("time", "download_mbps", "upload_mbps", "idle_latency_ms", "responsiveness_rpm")
+    clean = [{k: r.get(k) for k in keys} for r in items if isinstance(r, dict)]
+    clean = [r for r in clean if isinstance(r["time"], (int, float)) and isinstance(r["download_mbps"], (int, float))]
+    return _save_history(load_history() + clean)
+
+
 # --------------------------------------------------------------------------- device names
 
 NAMES_FILE = HERE / "names.json"
@@ -673,6 +707,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/api/pages": lambda: router.pages,
             "/api/page": lambda: self.page(q.get("path", [""])[0]),
             "/api/names": load_names,
+            "/api/speedhistory": load_history,
         }
         if path.path in routes:
             return self._api(routes[path.path])
@@ -691,7 +726,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/api/login": lambda: self.login(body),
             "/api/logout": lambda: (router.reset(), {"ok": True})[1],
             "/api/crawl": lambda: {"pages": len(router.crawl())},
-            "/api/speedtest": speed_test,
+            "/api/speedtest": run_and_record_speed_test,
+            "/api/speedhistory/import": lambda: import_history(body.get("items") or []),
             "/api/names": lambda: save_name(body.get("mac", ""), body.get("name", "")),
         }
         if self.path in routes:

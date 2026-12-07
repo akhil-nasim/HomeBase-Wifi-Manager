@@ -55,6 +55,23 @@
   details summary { cursor: pointer; color: var(--muted); }
   .pages a { display: block; padding: 3px 0; color: var(--accent); cursor: pointer; text-decoration: none; }
   pre { background: var(--bg); padding: 10px; border-radius: 8px; overflow: auto; max-height: 420px; font-size: 12px; }
+  /* Chart colors: validated pair (blue/orange) for each surface, light and dark. */
+  :root { --series-1: #257de0; --series-2: #f47230; }
+  @media (prefers-color-scheme: dark) { :root { --series-1: #338ced; --series-2: #e76624; } }
+  .legend { display: flex; gap: 16px; align-items: center; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
+  .legend i { display: inline-block; width: 14px; height: 2px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 4px 10px; font-size: 12px; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.on { background: var(--bg); font-weight: 600; }
+  #chart { position: relative; }
+  #chart svg { display: block; width: 100%; overflow: visible; }
+  #chart .tick { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+  #chart .end { font-size: 12px; fill: var(--ink); font-variant-numeric: tabular-nums; }
+  .tip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--line);
+         border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12);
+         white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -97,8 +114,19 @@
       <div class="stat"><b id="lat">–</b><span>Idle latency ms</span></div>
     </div>
     <dl id="link"><dt class="muted">Wi-Fi link</dt><dd class="muted">loading…</dd></dl>
-    <details style="margin-top:12px"><summary>Earlier results</summary><table id="history"></table></details>
     <div id="speedErr" class="error"></div>
+  </section>
+
+  <section class="wide" id="speedHistory">
+    <h2>Speed history <span id="histCount" class="pill"></span><span class="spacer"></span>
+      <span class="seg" role="group" aria-label="Time range">
+        <button data-range="1">24 h</button><button data-range="7">7 days</button>
+        <button data-range="30">30 days</button><button data-range="0" class="on">All</button>
+      </span></h2>
+    <div class="legend"><span><i style="background:var(--series-1)"></i>Download</span>
+      <span><i style="background:var(--series-2)"></i>Upload</span><span>Mbps</span></div>
+    <div id="chart"></div>
+    <details style="margin-top:10px"><summary>Table</summary><table id="history"></table></details>
   </section>
 
   <section class="wide" id="controls">
@@ -199,19 +227,112 @@ $("pass").onkeydown = $("code").onkeydown = e => { if (e.key === "Enter") $("log
 $("logoutBtn").onclick = async () => { await api("/api/logout", {}); setLoggedIn(false); };
 
 // ---- speed
-function renderHistory() {
-  const h = JSON.parse(localStorage.getItem("speedHistory") || "[]");
-  $("history").innerHTML = "<tr><th>When</th><th>Down</th><th>Up</th><th>Latency</th></tr>" +
-    h.slice().reverse().map(r => `<tr><td>${new Date(r.time*1000).toLocaleString()}</td>
-      <td>${r.download_mbps}</td><td>${r.upload_mbps}</td><td>${r.idle_latency_ms ?? "–"}</td></tr>`).join("");
+let speedHistory = [], histRange = 0;
+async function loadHistory() {
+  try {
+    // One-time move of results that older versions kept in this browser.
+    const old = JSON.parse(localStorage.getItem("speedHistory") || "[]");
+    speedHistory = old.length ? await api("/api/speedhistory/import", {items: old}) : await api("/api/speedhistory");
+    if (old.length) localStorage.removeItem("speedHistory");
+  } catch (e) { $("speedErr").textContent = e.message; }
+  renderHistory();
 }
+function renderHistory() {
+  const cutoff = histRange ? Date.now() / 1000 - histRange * 86400 : 0;
+  const rows = speedHistory.filter(r => r.time >= cutoff);
+  $("histCount").textContent = `${rows.length} test${rows.length === 1 ? "" : "s"}`;
+  $("history").innerHTML = "<tr><th>When</th><th>Download Mbps</th><th>Upload Mbps</th><th>Idle latency ms</th></tr>" +
+    rows.slice().reverse().map(r => `<tr><td>${new Date(r.time * 1000).toLocaleString()}</td>
+      <td>${r.download_mbps ?? "–"}</td><td>${r.upload_mbps ?? "–"}</td><td>${r.idle_latency_ms ?? "–"}</td></tr>`).join("");
+  drawChart(rows);
+}
+document.querySelectorAll("#speedHistory [data-range]").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#speedHistory [data-range]").forEach(x => x.classList.toggle("on", x === b));
+  histRange = +b.dataset.range; renderHistory();
+});
+window.addEventListener("resize", () => renderHistory());
+
+const SERIES = [
+  {key: "download_mbps", label: "Download", color: "var(--series-1)"},
+  {key: "upload_mbps", label: "Upload", color: "var(--series-2)"},
+];
+function niceMax(v) {
+  if (!(v > 0)) return 10;
+  const step = Math.pow(10, Math.floor(Math.log10(v)));
+  return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(m => m * step).find(n => n >= v);
+}
+function fmtTick(t, span) {
+  const d = new Date(t * 1000);
+  return span < 2 * 86400 ? d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})
+                          : d.toLocaleDateString([], {month: "short", day: "numeric"});
+}
+function drawChart(rows) {
+  const box = $("chart");
+  if (!rows.length) {
+    box.innerHTML = '<p class="muted" style="margin:24px 0">No tests in this range yet. Press <b>Run test</b> to add one.</p>';
+    return;
+  }
+  const W = Math.max(box.clientWidth, 320), H = 240, m = {l: 40, r: 110, t: 12, b: 28};
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  let t0 = rows[0].time, t1 = rows[rows.length - 1].time;
+  if (t1 - t0 < 3600) { t0 -= 1800; t1 += 1800; }           // one test, or several close together
+  const yMax = niceMax(Math.max(...rows.flatMap(r => SERIES.map(s => r[s.key] || 0))) * 1.1);
+  const x = t => m.l + (t - t0) / (t1 - t0) * iw;
+  const y = v => m.t + ih - v / yMax * ih;
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => f * yMax);
+  const xTicks = Array.from({length: 5}, (_, i) => t0 + (t1 - t0) * i / 4);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Download and upload speed over time">`;
+  yTicks.forEach(v => {
+    svg += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/>
+            <text class="tick" x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${+v.toFixed(1)}</text>`;
+  });
+  xTicks.forEach((t, i) => {
+    svg += `<text class="tick" x="${x(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${fmtTick(t, t1 - t0)}</text>`;
+  });
+  // Lines, then markers with a 2px surface ring so overlapping points stay readable.
+  SERIES.forEach(s => {
+    const pts = rows.filter(r => r[s.key] != null);
+    if (pts.length > 1) svg += `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"
+      points="${pts.map(r => `${x(r.time)},${y(r[s.key])}`).join(" ")}"/>`;
+    pts.forEach(r => svg += `<circle cx="${x(r.time)}" cy="${y(r[s.key])}" r="4" fill="${s.color}" stroke="var(--card)" stroke-width="2"/>`);
+  });
+  // Direct labels at the latest value, nudged apart if they would collide.
+  const last = rows[rows.length - 1];
+  const ends = SERIES.filter(s => last[s.key] != null).map(s => ({s, v: last[s.key], ly: y(last[s.key])}));
+  if (ends.length === 2 && Math.abs(ends[0].ly - ends[1].ly) < 16) {
+    const mid = (ends[0].ly + ends[1].ly) / 2, up = ends[0].ly <= ends[1].ly ? 0 : 1;
+    ends[up].ly = mid - 8; ends[1 - up].ly = mid + 8;
+  }
+  ends.forEach(e => svg += `<text class="end" x="${x(last.time) + 10}" y="${e.ly + 4}">${e.s.label} ${e.v}</text>`);
+  svg += `<line id="xhair" x1="0" x2="0" y1="${m.t}" y2="${m.t + ih}" stroke="var(--muted)" stroke-width="1" visibility="hidden"/>`;
+  svg += `<rect id="hit" x="${m.l}" y="${m.t}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
+  box.innerHTML = svg + '<div class="tip" id="tip" hidden></div>';
+
+  // Hover: snap a crosshair to the nearest test and show its numbers.
+  const hit = box.querySelector("#hit"), xhair = box.querySelector("#xhair"), tip = box.querySelector("#tip");
+  const svgEl = box.querySelector("svg");
+  hit.addEventListener("mousemove", ev => {
+    const r = svgEl.getBoundingClientRect(), px = (ev.clientX - r.left) * W / r.width;
+    const near = rows.reduce((a, b) => Math.abs(x(b.time) - px) < Math.abs(x(a.time) - px) ? b : a);
+    const cx = x(near.time);
+    xhair.setAttribute("x1", cx); xhair.setAttribute("x2", cx); xhair.setAttribute("visibility", "visible");
+    tip.innerHTML = `<b>${new Date(near.time * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"})}</b>` +
+      SERIES.map(s => `<div><i style="background:${s.color}"></i>${s.label}: ${near[s.key] ?? "–"} Mbps</div>`).join("") +
+      `<div class="muted">Idle latency: ${near.idle_latency_ms ?? "–"} ms</div>`;
+    tip.hidden = false;
+    const left = cx * r.width / W;
+    tip.style.left = Math.max(4, Math.min(left + 12, r.width - tip.offsetWidth - 4)) + "px";
+    tip.style.top = "8px";
+  });
+  hit.addEventListener("mouseleave", () => { tip.hidden = true; xhair.setAttribute("visibility", "hidden"); });
+}
+
 $("speedBtn").onclick = async () => {
   $("speedErr").textContent = ""; $("speedBtn").disabled = true; $("speedBtn").textContent = "Testing (~20 s)…";
   try {
     const r = await api("/api/speedtest", {});
     $("dl").textContent = r.download_mbps; $("ul").textContent = r.upload_mbps; $("lat").textContent = r.idle_latency_ms ?? "–";
-    const h = JSON.parse(localStorage.getItem("speedHistory") || "[]"); h.push(r);
-    localStorage.setItem("speedHistory", JSON.stringify(h.slice(-30))); renderHistory();
+    speedHistory.push(r); renderHistory();
   } catch (e) { $("speedErr").textContent = e.message; }
   $("speedBtn").disabled = false; $("speedBtn").textContent = "Run test";
 };
@@ -465,7 +586,7 @@ async function openPage(p) {
 }
 
 (async () => {
-  renderHistory(); loadLink();
+  loadHistory(); loadLink();
   const s = await api("/api/status");
   setLoggedIn(s.logged_in, s.pages);
 })();

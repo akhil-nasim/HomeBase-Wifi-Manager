@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wi-Fi Manager</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1d2330; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #2563eb; --ok: #15803d; --warn: #b45309; --bad: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111318; --card: #1a1d24; --ink: #e8eaef; --muted: #9aa1ad; --line: #2b2f38;
+            --accent: #6b9bff; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 12px; padding: 18px 28px;
+           border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 28px 60px; display: grid; gap: 20px;
+         grid-template-columns: 1fr 1fr; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+  section.wide { grid-column: 1 / -1; }
+  h2 { font-size: 15px; margin: 0 0 12px; display: flex; align-items: center; gap: 10px; }
+  h2 .spacer { flex: 1; }
+  .pill { font-size: 12px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: currentColor; }
+  .pill.bad { color: var(--bad); border-color: currentColor; }
+  button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line);
+           background: var(--card); color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  input { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+          background: var(--bg); color: var(--ink); width: 100%; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .row { display: flex; gap: 10px; align-items: end; }
+  .code { font: 600 18px ui-monospace, Menlo, monospace; letter-spacing: 2px; padding: 4px 12px;
+          border-radius: 8px; background: var(--bg); border: 1px dashed var(--line); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; }
+  td.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 99px;
+         background: var(--bg); border: 1px solid var(--line); color: var(--muted); margin-right: 4px; }
+  .muted { color: var(--muted); }
+  .error { color: var(--bad); margin-top: 8px; white-space: pre-wrap; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 6px 0 12px; }
+  .stat { background: var(--bg); border-radius: 10px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .stat span { font-size: 12px; color: var(--muted); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
+  dt { color: var(--muted); }
+  details summary { cursor: pointer; color: var(--muted); }
+  .pages a { display: block; padding: 3px 0; color: var(--accent); cursor: pointer; text-decoration: none; }
+  pre { background: var(--bg); padding: 10px; border-radius: 8px; overflow: auto; max-height: 420px; font-size: 12px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Wi-Fi Manager</h1>
+  <span id="routerPill" class="pill">Router: not connected</span>
+</header>
+<main>
+  <section id="loginCard">
+    <h2>Router login</h2>
+    <div id="loginForm">
+      <p class="muted" style="margin:0">Use the same login as the router's own page. Only one admin can be logged in at a time, so log out on your phone first.</p>
+      <label for="user">Username</label>
+      <input id="user" autocomplete="username">
+      <label for="pass">Password</label>
+      <input id="pass" type="password" autocomplete="current-password">
+      <label for="code">Verification code: type the code shown</label>
+      <div class="row">
+        <span id="codeShown" class="code">…</span>
+        <input id="code" style="flex:1" autocomplete="off">
+        <button id="newCode" title="Get a new code">↻</button>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <button id="loginBtn" class="primary">Log in</button>
+      </div>
+      <div id="loginErr" class="error"></div>
+    </div>
+    <div id="loggedIn" hidden>
+      <p>Connected to the router. <span id="pageCount" class="muted"></span></p>
+      <button id="logoutBtn">Disconnect</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Speed <span class="spacer"></span><button id="speedBtn" class="primary">Run test</button></h2>
+    <div class="stats">
+      <div class="stat"><b id="dl">–</b><span>Download Mbps</span></div>
+      <div class="stat"><b id="ul">–</b><span>Upload Mbps</span></div>
+      <div class="stat"><b id="lat">–</b><span>Idle latency ms</span></div>
+    </div>
+    <dl id="link"><dt class="muted">Wi-Fi link</dt><dd class="muted">loading…</dd></dl>
+    <details style="margin-top:12px"><summary>Earlier results</summary><table id="history"></table></details>
+    <div id="speedErr" class="error"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Devices on your network <span id="devCount" class="pill"></span><span class="spacer"></span>
+      <button id="devBtn">Refresh</button></h2>
+    <p class="muted" id="devNote" style="margin-top:0">Scans your network. Log in to the router to also see names and which devices are on Wi-Fi.</p>
+    <table>
+      <thead><tr><th>Name</th><th>IP address</th><th>MAC address</th><th>Seen by</th><th>Details</th></tr></thead>
+      <tbody id="devices"><tr><td colspan="5" class="muted">Press Refresh to scan.</td></tr></tbody>
+    </table>
+    <div id="devErr" class="error"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Router pages <span class="spacer"></span><span class="muted" style="font-weight:400;font-size:12px">read-only</span></h2>
+    <p class="muted" style="margin-top:0">Everything the router shows, read without changing anything. Blocking devices and client limits get added here once their router forms are checked.</p>
+    <div style="display:grid;grid-template-columns:260px 1fr;gap:16px">
+      <div class="pages" id="pages"><span class="muted">Log in to list pages.</span></div>
+      <div id="pageView" class="muted">Pick a page.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function api(path, body) {
+  const opts = body === undefined ? {} :
+    {method: "POST", headers: {"Content-Type": "application/json", "X-Wifi-Manager": "1"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if (r.status === 401) setLoggedIn(false);
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+function setLoggedIn(on, pages) {
+  $("loginForm").hidden = on;
+  $("loggedIn").hidden = !on;
+  $("routerPill").textContent = on ? "Router: connected" : "Router: not connected";
+  $("routerPill").className = "pill " + (on ? "ok" : "");
+  if (pages !== undefined) $("pageCount").textContent = `${pages} router pages read.`;
+  if (on) loadPages(); else newCode();
+}
+
+async function newCode() {
+  $("codeShown").textContent = "…";
+  try { $("codeShown").textContent = (await api("/api/login/challenge", {})).code || "(none)"; }
+  catch (e) { $("loginErr").textContent = "Can't reach the router: " + e.message; }
+}
+
+$("newCode").onclick = newCode;
+$("loginBtn").onclick = async () => {
+  $("loginErr").textContent = "";
+  $("loginBtn").disabled = true; $("loginBtn").textContent = "Logging in and reading pages…";
+  try {
+    const r = await api("/api/login", {username: $("user").value, password: $("pass").value, code: $("code").value});
+    $("pass").value = ""; $("code").value = "";
+    setLoggedIn(true, r.pages);
+    loadDevices();
+  } catch (e) { $("loginErr").textContent = e.message; newCode(); }
+  $("loginBtn").disabled = false; $("loginBtn").textContent = "Log in";
+};
+$("pass").onkeydown = $("code").onkeydown = e => { if (e.key === "Enter") $("loginBtn").click(); };
+$("logoutBtn").onclick = async () => { await api("/api/logout", {}); setLoggedIn(false); };
+
+// ---- speed
+function renderHistory() {
+  const h = JSON.parse(localStorage.getItem("speedHistory") || "[]");
+  $("history").innerHTML = "<tr><th>When</th><th>Down</th><th>Up</th><th>Latency</th></tr>" +
+    h.slice().reverse().map(r => `<tr><td>${new Date(r.time*1000).toLocaleString()}</td>
+      <td>${r.download_mbps}</td><td>${r.upload_mbps}</td><td>${r.idle_latency_ms ?? "–"}</td></tr>`).join("");
+}
+$("speedBtn").onclick = async () => {
+  $("speedErr").textContent = ""; $("speedBtn").disabled = true; $("speedBtn").textContent = "Testing (~20 s)…";
+  try {
+    const r = await api("/api/speedtest", {});
+    $("dl").textContent = r.download_mbps; $("ul").textContent = r.upload_mbps; $("lat").textContent = r.idle_latency_ms ?? "–";
+    const h = JSON.parse(localStorage.getItem("speedHistory") || "[]"); h.push(r);
+    localStorage.setItem("speedHistory", JSON.stringify(h.slice(-30))); renderHistory();
+  } catch (e) { $("speedErr").textContent = e.message; }
+  $("speedBtn").disabled = false; $("speedBtn").textContent = "Run test";
+};
+async function loadLink() {
+  try {
+    const w = await api("/api/wifi");
+    $("link").innerHTML = Object.entries(w).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("") ||
+      "<dt class=muted>Wi-Fi</dt><dd class=muted>not connected</dd>";
+  } catch (e) { $("link").innerHTML = `<dt>Wi-Fi</dt><dd class=muted>${esc(e.message)}</dd>`; }
+}
+
+// ---- devices
+async function loadDevices() {
+  $("devErr").textContent = ""; $("devBtn").disabled = true; $("devBtn").textContent = "Scanning…";
+  try {
+    const r = await api("/api/devices");
+    $("devCount").textContent = r.devices.length + " found";
+    $("devNote").textContent = r.router_connected
+      ? "From the router's tables plus a scan of your network."
+      : "Network scan only. Log in to the router to also see names and which devices are on Wi-Fi.";
+    $("devErr").textContent = [r.router_error, r.scan_hint].filter(Boolean).join("\n");
+    $("devices").innerHTML = r.devices.map(d => {
+      const seen = [d.self && "this Mac", d.wifi && "Wi-Fi", d.on_router && "router", d.online && "online now"].filter(Boolean);
+      const extra = Object.entries(d).filter(([k]) => !["mac","ip","name","sources","wifi","on_router","online","self","private_mac"].includes(k))
+        .map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>");
+      return `<tr><td>${esc(d.name) || '<span class=muted>Unknown</span>'}</td><td class=mono>${esc(d.ip)}</td>
+        <td class=mono>${esc(d.mac)}${d.private_mac ? ' <span class=tag title="This device hides its real MAC (private address)">private</span>' : ""}</td>
+        <td>${seen.map(s => `<span class=tag>${s}</span>`).join("")}</td><td class=muted>${extra}</td></tr>`;
+    }).join("") || '<tr><td colspan=5 class=muted>No devices found.</td></tr>';
+  } catch (e) { $("devErr").textContent = e.message; }
+  $("devBtn").disabled = false; $("devBtn").textContent = "Refresh";
+}
+$("devBtn").onclick = loadDevices;
+
+// ---- router pages
+async function loadPages() {
+  const pages = await api("/api/pages");
+  $("pages").innerHTML = Object.entries(pages).sort().map(([p, i]) =>
+    `<a data-p="${esc(p)}">${esc(p)}${i.device_rows ? " <span class=tag>devices</span>" : ""}</a>`).join("") ||
+    "<span class=muted>No pages found.</span>";
+  $("pages").querySelectorAll("a").forEach(a => a.onclick = () => openPage(a.dataset.p));
+}
+async function openPage(p) {
+  $("pageView").textContent = "Loading…";
+  try {
+    const r = await api("/api/page?path=" + encodeURIComponent(p));
+    const forms = r.forms.map(f => `<h3 style="font-size:13px">Form “${esc(f.name)}” → ${esc(f.action)}</h3><table>` +
+      f.fields.filter(x => x.type !== "hidden").map(x =>
+        `<tr><td>${esc(x.label)}</td><td class=mono>${esc(x.name)}</td><td>${esc(x.type === "password" ? "••••" : (x.kind === "input" && ["checkbox","radio"].includes(x.type) ? (x.checked ? "on" : "off") : x.value))}</td></tr>`).join("") + "</table>").join("");
+    const rows = r.rows.map(row => row.map(esc).join("  |  ")).join("\n");
+    $("pageView").innerHTML = `<b>${esc(p)}</b>${forms}${rows ? `<pre>${rows}</pre>` : ""}`;
+  } catch (e) { $("pageView").innerHTML = `<span class=error>${esc(e.message)}</span>`; }
+}
+
+(async () => {
+  renderHistory(); loadLink();
+  const s = await api("/api/status");
+  setLoggedIn(s.logged_in, s.pages);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,3 @@
+# Copies of router pages: they contain your Wi-Fi and ISP settings.
+dumps/
+__pycache__/

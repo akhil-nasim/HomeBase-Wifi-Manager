@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Local Wi-Fi manager for the XPON ONT router (Boa web server) at 192.168.1.1.
+
+Runs a small dashboard on http://localhost:8765 using only the Python standard
+library. It logs in to the router the same way the router's own login page
+does, reads connected devices, scans the LAN, runs speed tests and lets you
+browse the router's pages. Nothing is written to the router yet: write actions
+(blocking devices, client limits) are added only once the router's own forms
+have been checked, because these firmwares fill most form values with
+JavaScript and a blind re-post could overwrite settings.
+"""
+import concurrent.futures
+import http.cookiejar
+import http.server
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROUTER = os.environ.get("ROUTER_URL", "http://192.168.1.1").rstrip("/")
+PORT = int(os.environ.get("PORT", "8765"))
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+DUMP_DIR = HERE / "dumps"
+LOGIN_PATH = "/admin/login_en.asp"
+LOGIN_ACTION = "/boaform/admin/formLogin_en"
+ENCODING = "gbk"
+
+MAC_RE = re.compile(r"(?<![0-9A-Fa-f:-])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:-])")
+IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+LINK_RE = re.compile(r"""['"]([^'"\s<>]+?\.(?:asp|html?)(?:\?[^'"\s<>]*)?)['"]""", re.I)
+# Pages never fetched by the crawler: anything that could act on the router.
+RISKY_PAGE = re.compile(
+    r"logout|logoff|reboot|restart|reset|restore|default|upgrade|firmware|factory|"
+    r"backup|saveconf|login|/boaform/", re.I)
+# Pages whose MAC rows are rules or the router's own addresses, not devices.
+NOT_DEVICE_PAGE = re.compile(r"filter|acl|wlactrl|bind|wan|pon|loid|route|qos|portmap", re.I)
+
+
+# --------------------------------------------------------------------------- HTML parsing
+
+def strip_tags(html):
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", html)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class PageParser(HTMLParser):
+    """Collects forms (with their fields) and table rows from a page."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms, self.rows = [], []
+        self.form = self.select = self.textarea = None
+        self.row = self.cell = None
+        self.recent_text = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v if v is not None else "") for k, v in attrs}
+        if tag == "form":
+            self.form = {"name": a.get("name", ""), "action": a.get("action", ""),
+                         "method": (a.get("method") or "get").lower(), "fields": []}
+            self.forms.append(self.form)
+        elif tag == "tr":
+            self.row = []
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = {"text": "", "th": tag == "th"}
+        elif self.form is not None and tag == "input" and a.get("name"):
+            ftype = (a.get("type") or "text").lower()
+            if ftype in ("button", "submit", "reset", "image"):
+                return
+            self.form["fields"].append({
+                "kind": "input", "type": ftype, "name": a["name"], "value": a.get("value", ""),
+                "checked": "checked" in a, "label": self._label()})
+        elif self.form is not None and tag == "select" and a.get("name"):
+            self.select = {"kind": "select", "name": a["name"], "options": [], "label": self._label()}
+            self.form["fields"].append(self.select)
+        elif tag == "option" and self.select is not None:
+            self.select["options"].append({"value": a.get("value"), "text": "", "selected": "selected" in a})
+        elif self.form is not None and tag == "textarea" and a.get("name"):
+            self.textarea = {"kind": "textarea", "name": a["name"], "value": "", "label": self._label()}
+            self.form["fields"].append(self.textarea)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.form = None
+        elif tag == "select":
+            self.select = None
+        elif tag == "textarea":
+            self.textarea = None
+        elif tag in ("td", "th") and self.cell is not None and self.row is not None:
+            self.row.append(self.cell)
+            self.cell = None
+        elif tag == "tr" and self.row is not None:
+            if self.cell is not None:
+                self.row.append(self.cell)
+                self.cell = None
+            cells = [{"text": re.sub(r"\s+", " ", c["text"]).strip(), "th": c["th"]} for c in self.row]
+            if any(c["text"] for c in cells):
+                self.rows.append(cells)
+            self.row = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell["text"] += data
+        if self.select is not None and self.select["options"]:
+            opt = self.select["options"][-1]
+            opt["text"] += data.strip()
+            if opt["value"] is None:
+                opt["value"] = opt["text"]
+        if self.textarea is not None:
+            self.textarea["value"] += data
+        stripped = data.strip()
+        if stripped:
+            self.recent_text = (self.recent_text + [stripped])[-3:]
+
+    def _label(self):
+        return self.recent_text[-1].rstrip(":：").strip() if self.recent_text else ""
+
+
+def parse_page(html):
+    p = PageParser()
+    try:
+        p.feed(html)
+        p.close()
+    except Exception:  # broken router HTML: keep what was parsed
+        pass
+    for form in p.forms:
+        for f in form["fields"]:
+            if f["kind"] == "select":
+                chosen = next((o for o in f["options"] if o["selected"]), f["options"][0] if f["options"] else None)
+                f["value"] = chosen["value"] if chosen else ""
+    return p.forms, p.rows
+
+
+def norm_mac(mac):
+    parts = re.split(r"[:-]", mac.strip())
+    return ":".join(p.zfill(2) for p in parts).lower()
+
+
+def is_private_mac(mac):
+    """Locally administered bit set: phones/laptops using a randomized MAC."""
+    return int(mac.split(":")[0], 16) & 0b10 != 0
+
+
+# --------------------------------------------------------------------------- router client
+
+class SessionExpired(Exception):
+    pass
+
+
+class Router:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.logged_in = False
+        self.home = None
+        self.login_form = None
+        self.pages = {}          # path -> {"title", "forms", "macs", "device_rows"}
+        self.last_error = ""
+
+    def _request(self, path, data=None, referer=None, timeout=10):
+        url = path if path.startswith("http") else ROUTER + path
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data, encoding=ENCODING).encode("ascii")
+        req = urllib.request.Request(url, data=body, headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh) wifi-manager",
+            "Referer": referer or (ROUTER + "/"),
+        })
+        with self.opener.open(req, timeout=timeout) as r:
+            return r.geturl(), r.read().decode(ENCODING, "replace")
+
+    def get(self, path):
+        final, html = self._request(path)
+        if "login" in urllib.parse.urlparse(final).path.lower() and "login" not in path.lower():
+            self.logged_in = False
+            raise SessionExpired("The router logged this session out. Log in again.")
+        return html
+
+    # --- login -------------------------------------------------------------
+    def login_challenge(self):
+        """Fetch a fresh login page; return the verification code it displays."""
+        self.reset()
+        _, html = self._request(LOGIN_PATH)
+        forms, _ = parse_page(html)
+        form = next((f for f in forms if "login" in f["action"].lower()), forms[0] if forms else None)
+        if not form:
+            raise RuntimeError("Could not find the login form on the router page.")
+        self.login_form = form
+        m = re.search(r"""id=["']?check_code["']?[^>]*value=["']([^"']+)""", html) or \
+            re.search(r"""check_code'\)\.value\s*=\s*'([^']+)'""", html)
+        return m.group(1) if m else ""
+
+    def login(self, username, password, code):
+        if not self.login_form:
+            self.login_challenge()
+        data = {f["name"]: f.get("value", "") for f in self.login_form["fields"]
+                if f["kind"] != "input" or f["type"] not in ("checkbox", "radio") or f["checked"]}
+        data.update({"username": username, "psd": password, "verification_code": code})
+        action = self.login_form["action"] or LOGIN_ACTION
+        _, html = self._request(action, data, referer=ROUTER + LOGIN_PATH)
+        self.login_form = None
+        # The answer page varies by firmware; the reliable check is whether
+        # the router still sends us back to the login page afterwards.
+        final, _ = self._request("/")
+        if "login" in urllib.parse.urlparse(final).path.lower():
+            alert = re.search(r"""alert\(\s*["']([^"']+)""", html)
+            msg = alert.group(1) if alert else strip_tags(html)[:200]
+            raise RuntimeError(msg or "The router refused the login. Check the username, password and code.")
+        self.logged_in = True
+        self.home = urllib.parse.urlparse(final).path or "/"
+        return self.home
+
+    # --- discovery ---------------------------------------------------------
+    def crawl(self, limit=120):
+        """Fetch every reachable read-only page once, save a copy, index it."""
+        DUMP_DIR.mkdir(exist_ok=True)
+        start = [self.home or "/", "/admin/index.asp", "/"]
+        queue, seen = list(dict.fromkeys(start)), set()
+        while queue and len(seen) < limit:
+            path = queue.pop(0)
+            if path in seen or RISKY_PAGE.search(path):
+                continue
+            seen.add(path)
+            try:
+                html = self.get(path)
+            except SessionExpired:
+                raise
+            except Exception:
+                continue
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", path.strip("/")) or "root"
+            (DUMP_DIR / f"{safe}.html").write_text(html, encoding="utf-8")
+            self._index(path, html)
+            for link in LINK_RE.findall(html):
+                absolute = urllib.parse.urljoin(ROUTER + path, link)
+                if not absolute.startswith(ROUTER):
+                    continue
+                rel = absolute[len(ROUTER):] or "/"
+                if rel not in seen and not RISKY_PAGE.search(rel):
+                    queue.append(rel)
+        (DUMP_DIR / "_index.json").write_text(json.dumps(self.pages, indent=2), encoding="utf-8")
+        return self.pages
+
+    def _index(self, path, html):
+        forms, rows = parse_page(html)
+        title = re.search(r"(?is)<title>(.*?)</title>", html)
+        device_rows = [] if NOT_DEVICE_PAGE.search(path) else device_rows_from(rows)
+        self.pages[path] = {
+            "title": strip_tags(title.group(1)) if title else "",
+            "forms": [{"name": f["name"], "action": f["action"], "fields": len(f["fields"])} for f in forms],
+            "macs": len(MAC_RE.findall(html)),
+            "device_rows": len(device_rows),
+        }
+        return forms, rows, device_rows
+
+    # --- devices -----------------------------------------------------------
+    def devices(self):
+        found = {}
+        for path, info in list(self.pages.items()):
+            if not info["device_rows"]:
+                continue
+            _, _, rows = self._index(path, self.get(path))
+            for d in rows:
+                entry = found.setdefault(d["mac"], {"mac": d["mac"], "ip": "", "name": "", "sources": []})
+                entry["ip"] = entry["ip"] or d["ip"]
+                entry["name"] = entry["name"] or d["name"]
+                entry["sources"].append(path)
+                if re.search(r"wl|wifi|wlan|wireless", path, re.I):
+                    entry["wifi"] = True
+                    entry.update({k: v for k, v in d["extra"].items() if k not in entry})
+        return list(found.values())
+
+
+def device_rows_from(rows):
+    """Turn table rows that contain a MAC address into device records."""
+    out, header = [], []
+    for cells in rows:
+        texts = [c["text"] for c in cells]
+        if all(c["th"] for c in cells) or (not any(MAC_RE.search(t) for t in texts) and len(texts) > 2):
+            header = [t.lower() for t in texts]
+            continue
+        macs = [m for t in texts for m in MAC_RE.findall(t)]
+        if not macs:
+            continue
+        # "MAC Address | xx:xx..." two-cell rows are the router's own details.
+        if len(texts) == 2 and not MAC_RE.search(texts[0]):
+            continue
+        mac = norm_mac(macs[0])
+        ip = next((m for t in texts for m in IP_RE.findall(t)), "")
+        name, extra = "", {}
+        for i, t in enumerate(texts):
+            h = header[i] if i < len(header) and len(header) == len(texts) else ""
+            if not t or MAC_RE.search(t) or IP_RE.search(t):
+                continue
+            if h and re.search(r"host|name|device", h):
+                name = t
+            elif h:
+                extra[h] = t
+            elif not name and re.search(r"[A-Za-z]", t) and len(t) <= 40:
+                name = t
+        out.append({"mac": mac, "ip": ip, "name": name, "extra": extra})
+    return out
+
+
+# --------------------------------------------------------------------------- local network
+
+def run(cmd, timeout=60):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def wifi_link():
+    out = run(["system_profiler", "SPAirPortDataType"], timeout=30)
+    block = out.split("Current Network Information:", 1)[-1].split("Other Local Wi-Fi Networks", 1)[0]
+    info = {}
+    for key in ("PHY Mode", "Channel", "Security", "Signal / Noise", "Transmit Rate", "MCS Index"):
+        m = re.search(rf"{re.escape(key)}:\s*(.+)", block)
+        if m:
+            info[key] = m.group(1).strip()
+    return info
+
+
+def own_addresses():
+    iface = "en0"
+    ip = run(["ipconfig", "getifaddr", iface], timeout=5).strip()
+    ether = re.search(r"ether\s+([0-9a-f:]+)", run(["ifconfig", iface], timeout=5))
+    return ip, norm_mac(ether.group(1)) if ether else ""
+
+
+def lan_scan():
+    """Ping every address on this /24, then read the ARP table."""
+    my_ip, my_mac = own_addresses()
+    if not my_ip:
+        return []
+    net = ipaddress.ip_network(f"{my_ip}/24", strict=False)
+
+    def ping(ip):
+        subprocess.run(["ping", "-c", "1", "-W", "400", str(ip)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    with concurrent.futures.ThreadPoolExecutor(64) as pool:
+        list(pool.map(ping, net.hosts()))
+    devices = [{"mac": my_mac, "ip": my_ip, "name": "This Mac", "self": True}]
+    devices += [d for d in parse_arp(run(["arp", "-an"], timeout=10)) if ipaddress.ip_address(d["ip"]) in net]
+    return devices
+
+
+def parse_arp(text):
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"\? \((\d+\.\d+\.\d+\.\d+)\) at ([0-9a-fA-F:]+) on", line)
+        if m and m.group(2).lower() != "ff:ff:ff:ff:ff:ff":
+            out.append({"mac": norm_mac(m.group(2)), "ip": m.group(1), "name": ""})
+    return out
+
+
+# macOS hides other devices' hardware addresses (and shows 02:00:00:00:00:00
+# for our own) from apps without Local Network / Location access.
+MASKED_MAC = "02:00:00:00:00:00"
+SCAN_HINT = ("macOS is hiding other devices from this app. Allow it in System Settings → "
+             "Privacy & Security → Local Network (Terminal or Python), then restart the app. "
+             "Logging in to the router also lists devices.")
+
+
+def speed_test():
+    out = run(["networkQuality", "-c", "-s"], timeout=120)
+    data = json.loads(out)
+    mbps = lambda v: round(v / 1e6, 1) if isinstance(v, (int, float)) else None
+    return {
+        "time": int(time.time()),
+        "download_mbps": mbps(data.get("dl_throughput")),
+        "upload_mbps": mbps(data.get("ul_throughput")),
+        "idle_latency_ms": round(data["base_rtt"], 1) if isinstance(data.get("base_rtt"), (int, float)) else None,
+        "responsiveness_rpm": data.get("responsiveness") or data.get("dl_responsiveness"),
+    }
+
+
+# --------------------------------------------------------------------------- web server
+
+router = Router()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "wifi-manager"
+
+    def log_message(self, fmt, *args):  # keep the terminal quiet
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _trusted(self):
+        """Refuse requests from other websites (CSRF / DNS rebinding)."""
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("localhost", "127.0.0.1"):
+            return False
+        if self.command == "POST" and self.headers.get("X-Wifi-Manager") != "1":
+            return False
+        return True
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def _api(self, fn):
+        try:
+            with router.lock:
+                self._send(200, fn())
+        except SessionExpired as e:
+            self._send(401, {"error": str(e)})
+        except Exception as e:
+            self._send(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def do_GET(self):
+        if not self._trusted():
+            return self._send(403, {"error": "forbidden"})
+        path = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(path.query)
+        if path.path == "/":
+            return self._send(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+        routes = {
+            "/api/status": lambda: {"logged_in": router.logged_in, "router": ROUTER,
+                                     "pages": len(router.pages), "home": router.home},
+            "/api/wifi": wifi_link,
+            "/api/devices": self.devices,
+            "/api/pages": lambda: router.pages,
+            "/api/page": lambda: self.page(q.get("path", [""])[0]),
+        }
+        if path.path in routes:
+            return self._api(routes[path.path])
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._trusted():
+            return self._send(403, {"error": "forbidden"})
+        body = self._body()
+        routes = {
+            "/api/login/challenge": lambda: {"code": router.login_challenge()},
+            "/api/login": lambda: self.login(body),
+            "/api/logout": lambda: (router.reset(), {"ok": True})[1],
+            "/api/crawl": lambda: {"pages": len(router.crawl())},
+            "/api/speedtest": speed_test,
+        }
+        if self.path in routes:
+            return self._api(routes[self.path])
+        self._send(404, {"error": "not found"})
+
+    def login(self, body):
+        home = router.login(body.get("username", ""), body.get("password", ""), body.get("code", ""))
+        pages = router.crawl()
+        return {"ok": True, "home": home, "pages": len(pages)}
+
+    def devices(self):
+        merged = {}
+        router_error = ""
+        if router.logged_in:
+            try:
+                for d in router.devices():
+                    merged[d["mac"]] = {**d, "on_router": True}
+            except SessionExpired as e:
+                router_error = str(e)
+        scanned = lan_scan()
+        scan_hint = SCAN_HINT if len(scanned) <= 1 or any(d["mac"] == MASKED_MAC for d in scanned) else ""
+        for d in scanned:
+            entry = merged.setdefault(d["mac"], {"mac": d["mac"], "ip": "", "name": "", "sources": []})
+            entry["ip"] = entry.get("ip") or d["ip"]
+            entry["name"] = entry.get("name") or d["name"]
+            entry["online"] = True
+            entry["self"] = d.get("self", False)
+        for d in merged.values():
+            d["private_mac"] = is_private_mac(d["mac"])
+        devs = sorted(merged.values(), key=lambda d: tuple(int(x) for x in (d.get("ip") or "999.0.0.0").split(".")))
+        return {"devices": devs, "router_connected": router.logged_in,
+                "router_error": router_error, "scan_hint": scan_hint}
+
+    def page(self, path):
+        if not path.startswith("/") or RISKY_PAGE.search(path):
+            raise ValueError("That page is not opened by this tool.")
+        html = router.get(path)
+        forms, rows = parse_page(html)
+        return {"path": path, "forms": forms, "rows": [[c["text"] for c in r] for r in rows][:200]}
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"Wi-Fi manager running at http://localhost:{PORT}  (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

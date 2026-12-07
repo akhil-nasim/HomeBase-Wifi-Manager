@@ -499,7 +499,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        if e.errno == 48:  # EADDRINUSE on macOS
+            raise SystemExit(
+                f"Port {PORT} is already in use: HomeBase (or another app) is already running.\n"
+                f"Open http://localhost:{PORT}, or stop the old copy with:\n"
+                f"  kill $(lsof -tiTCP:{PORT} -sTCP:LISTEN)")
+        raise
     print(f"HomeBase running at http://localhost:{PORT}  (Ctrl+C to stop)")
     try:
         server.serve_forever()

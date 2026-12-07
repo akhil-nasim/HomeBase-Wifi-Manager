@@ -16,6 +16,8 @@ import ipaddress
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -312,7 +314,145 @@ class Router:
                 if re.search(r"wl|wifi|wlan|wireless", path, re.I):
                     entry["wifi"] = True
                     entry.update({k: v for k, v in d["extra"].items() if k not in entry})
+        # The router's DHCP list ("LAN Device Info") holds the names devices
+        # send when they join, e.g. "Galaxy-M02". It's built by a script, so
+        # read the script's data rather than the HTML table.
+        try:
+            html = self.get(LAN_DEVICES_PAGE)
+        except SessionExpired:
+            raise
+        except Exception:
+            html = ""
+        for rec in js_records(html, "clts"):
+            mac = rec.get("macAddr", "")
+            if not MAC_RE.fullmatch(mac):
+                continue
+            entry = found.setdefault(norm_mac(mac), {"mac": norm_mac(mac), "ip": "", "name": "", "sources": []})
+            entry["ip"] = entry["ip"] or rec.get("ipAddr", "")
+            if rec.get("devname"):
+                entry["hostname"] = rec["devname"]
+            entry["sources"].append(LAN_DEVICES_PAGE)
         return list(found.values())
+
+
+LAN_DEVICES_PAGE = "/status_ethernet_info_en.asp"
+
+
+def js_records(html, array):
+    """Read `array.push(new it_nr("0", new it("key", "value"), ...))` lines."""
+    out = []
+    for line in re.findall(rf"{re.escape(array)}\.push\((.*?)\);\s*$", html, re.M):
+        out.append(dict(re.findall(r'new it\("([^"]+)",\s*"?([^")]*)"?\)', line)))
+    return out
+
+
+# --------------------------------------------------------------------------- identifying devices
+
+def mdns_name(ip, timeout=0.8):
+    """Ask a device for its own name (Bonjour / mDNS reverse lookup)."""
+    labels = list(reversed(ip.split("."))) + ["in-addr", "arpa"]
+    query = struct.pack(">6H", 0x4842, 0, 1, 0, 0, 0)
+    query += b"".join(bytes([len(p)]) + p.encode() for p in labels) + b"\0" + struct.pack(">2H", 12, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(query, (ip, 5353))
+        data, _ = sock.recvfrom(4096)
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+    try:
+        qd, an = struct.unpack(">2H", data[4:8])
+        off = 12
+        for _ in range(qd):
+            _, off = _dns_name(data, off)
+            off += 4
+        for _ in range(an):
+            _, off = _dns_name(data, off)
+            rtype, _, _, rdlen = struct.unpack(">2HIH", data[off:off + 10])
+            off += 10
+            if rtype == 12:
+                return _dns_name(data, off)[0].rstrip(".")
+            off += rdlen
+    except (struct.error, IndexError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def _dns_name(data, off):
+    parts, jumped, end = [], False, off
+    for _ in range(64):
+        n = data[off]
+        if n == 0:
+            off += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if not jumped:
+                end = off + 2
+            off, jumped = ((n & 0x3F) << 8) | data[off + 1], True
+            continue
+        parts.append(data[off + 1:off + 1 + n].decode())
+        off += 1 + n
+    return ".".join(parts) + ".", (end if jumped else off)
+
+
+def port_open(ip, port, timeout=0.6):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+# Name patterns -> (kind, brand). Checked against router and Bonjour names.
+DEVICE_PATTERNS = [
+    (r"iphone", "iPhone", "Apple"), (r"ipad", "iPad", "Apple"),
+    (r"macbook|imac|mac-?mini|mac-?pro|mac-?studio", "Mac", "Apple"),
+    (r"apple-?tv", "Apple TV", "Apple"), (r"apple-?watch", "Apple Watch", "Apple"),
+    (r"galaxy-?tab|sm-t\d", "Android tablet", "Samsung"),
+    (r"galaxy|samsung|\bsm-[a-z]\d|\bs2\d\b|\bs2\d-?(ultra|plus)\b", "Android phone", "Samsung"),
+    (r"moto|motorola", "Android phone", "Motorola"), (r"pixel", "Android phone", "Google"),
+    (r"redmi|xiaomi|poco|\bmi-", "Android phone", "Xiaomi"), (r"oneplus", "Android phone", "OnePlus"),
+    (r"vivo", "Android phone", "Vivo"), (r"oppo", "Android phone", "Oppo"),
+    (r"realme", "Android phone", "Realme"), (r"nokia", "Android phone", "Nokia"),
+    (r"chromecast|google-?tv", "Chromecast / Google TV", "Google"),
+    (r"bravia|webos|tizen|smart-?tv|\btv\b|firetv|fire-tv", "Smart TV", ""),
+    (r"echo|alexa|kindle", "Amazon device", "Amazon"),
+    (r"desktop-|laptop-|windows", "Windows PC", ""),
+    (r"android", "Android device", ""),
+]
+GENERIC_NAME = re.compile(r"^(android|localhost|unknown|espressif)(-\d+)?$", re.I)
+
+
+def classify(d):
+    if d.get("gateway"):
+        return "Router", ""
+    if d.get("self"):
+        return "Mac (this one)", "Apple"
+    text = " ".join(filter(None, [d.get("hostname"), d.get("mdns")])).lower()
+    for pattern, kind, brand in DEVICE_PATTERNS:
+        if re.search(pattern, text):
+            return kind, brand
+    if d.get("ios"):
+        return "iPhone or iPad", "Apple"
+    return "", ""
+
+
+def identify(devices):
+    """Fill in kind, brand and a best name for each device, in parallel."""
+    def probe(d):
+        ip = d.get("ip")
+        if ip and not d.get("self") and not d.get("gateway"):
+            d["mdns"] = mdns_name(ip)
+            d["ios"] = port_open(ip, 62078)  # iPhone/iPad sync service
+        d["kind"], d["brand"] = classify(d)
+        mdns = re.sub(r"\.local$", "", d.get("mdns") or "")
+        d["name"] = d.get("name") or d.get("hostname") or ("" if GENERIC_NAME.match(mdns) else mdns)
+        if not d.get("mdns"):
+            d.pop("mdns", None)
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        list(pool.map(probe, devices))
 
 
 def device_rows_from(rows):
@@ -582,6 +722,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             entry["self"] = entry.get("self") or d.get("self", False)
             if d.get("gateway"):
                 entry.update(gateway=True, name=entry.get("name") or "Router")
+        identify(list(merged.values()))
         names = load_names()
         for d in merged.values():
             d["private_mac"] = is_private_mac(d["mac"])

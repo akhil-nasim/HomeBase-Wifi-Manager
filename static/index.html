@@ -240,7 +240,7 @@ async function loadDevices() {
 }
 let lastDevices = [], blocked = [], routerOn = false;
 function renderDevices() {
-  const hidden = ["mac","ip","name","named","sources","wifi","on_router","online","self","gateway","private_mac"];
+  const hidden = ["mac","ip","name","named","sources","wifi","on_router","online","self","gateway","private_mac","hostname","mdns","ios","kind","brand"];
   const shown = lastDevices.concat(blocked.filter(m => !lastDevices.some(d => d.mac === m))
     .map(m => ({mac: m, name: "", sources: [], offline: true})));
   $("devices").innerHTML = shown.map(d => {
@@ -252,7 +252,11 @@ function renderDevices() {
     const actions = d.self || d.gateway ? "" :
       `<button data-rename="${esc(d.mac)}">Rename</button> ` +
       (routerOn ? `<button data-${isBlocked ? "unblock" : "block"}="${esc(d.mac)}">${isBlocked ? "Unblock" : "Block"}</button>` : "");
-    return `<tr><td>${esc(d.name) || '<span class=muted>Unknown</span>'}</td><td class=mono>${esc(d.ip)}</td>
+    const type = [d.brand, d.kind].filter(Boolean).join(" · ");
+    const nameCell = (esc(d.name) || `<span class=muted>${esc(d.kind) || "Unknown"}</span>`) +
+      (type && d.name ? `<div class=muted style="font-size:12px">${esc(type)}</div>` :
+       d.brand && !d.name ? `<div class=muted style="font-size:12px">${esc(d.brand)}</div>` : "");
+    return `<tr><td>${nameCell}</td><td class=mono>${esc(d.ip)}</td>
       <td class=mono>${esc(d.mac)}${d.private_mac ? ' <span class=tag title="This device hides its real MAC (private address)">private</span>' : ""}</td>
       <td>${seen.map(s => `<span class=tag${s === "blocked" ? ' style="color:var(--bad)"' : ""}>${s}</span>`).join("")}</td>
       <td class=muted>${extra}</td><td style="white-space:nowrap">${actions}</td></tr>`;

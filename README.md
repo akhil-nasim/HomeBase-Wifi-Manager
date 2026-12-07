@@ -17,7 +17,7 @@ Then open http://localhost:8765.
 ## What it does
 
 - **Router login**: the same username, password and verification code as the router's own page. The password is never saved. The router allows one admin at a time, so log out on your phone first.
-- **Devices**: every device on your network, with names and Wi-Fi status from the router's tables once you're logged in. Devices with a randomized MAC address are tagged "private".
+- **Devices**: every device on your network, with Wi-Fi status from the router once you're logged in. Each device is identified as best it can be: the name it gave the router when it joined (e.g. "Galaxy-M02"), the name it announces over Bonjour, and whether the iPhone/iPad sync port is open. From those it shows a type and brand, such as "Samsung · Android phone". Devices with a randomized MAC address are tagged "private", since their address says nothing about the maker.
 - **Speed**: runs Apple's `networkQuality` test and keeps your last 30 results.
 - **Wi-Fi controls**: set the most devices allowed on Wi-Fi, and block or unblock devices (blocked devices lose internet access; the router holds up to 16). Each change goes through the router's own page: HomeBase loads it in a hidden frame, changes only that field, presses the router's own button, then reloads the page to check the change stuck. It refuses to touch the MAC filter's White List mode, where one wrong step cuts off every device.
 - **Names**: rename any device; names are kept in `names.json` on this Mac.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Wi-Fi manager for the XPON ONT router (Boa web server) at 192.168.1.1.
+"""HomeBase: local Wi-Fi manager for the XPON ONT router (Boa web server) at 192.168.1.1.
 
 Runs a small dashboard on http://localhost:8765 using only the Python standard
 library. It logs in to the router the same way the router's own login page
@@ -500,7 +500,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Wi-Fi manager running at http://localhost:{PORT}  (Ctrl+C to stop)")
+    print(f"HomeBase running at http://localhost:{PORT}  (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

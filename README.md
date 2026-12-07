@@ -1,4 +1,4 @@
-# Wi-Fi Manager
+# HomeBase — Wi-Fi Manager
 
 A small dashboard for the home fiber router (XPON ONT at 192.168.1.1). It runs only on this Mac, at http://localhost:8765, and needs nothing installed besides the Python that comes with macOS.
 

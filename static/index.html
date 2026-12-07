@@ -240,16 +240,16 @@ async function loadDevices() {
 }
 let lastDevices = [], blocked = [], routerOn = false;
 function renderDevices() {
-  const hidden = ["mac","ip","name","named","sources","wifi","on_router","online","self","private_mac"];
+  const hidden = ["mac","ip","name","named","sources","wifi","on_router","online","self","gateway","private_mac"];
   const shown = lastDevices.concat(blocked.filter(m => !lastDevices.some(d => d.mac === m))
     .map(m => ({mac: m, name: "", sources: [], offline: true})));
   $("devices").innerHTML = shown.map(d => {
     const isBlocked = blocked.includes(d.mac);
-    const seen = [d.self && "this Mac", d.wifi && "Wi-Fi", d.on_router && "router", d.online && "online now",
+    const seen = [d.self && "this Mac", d.gateway && "router itself", d.wifi && "Wi-Fi", d.on_router && "router", d.online && "online now",
                   isBlocked && "blocked"].filter(Boolean);
     const extra = Object.entries(d).filter(([k]) => !hidden.includes(k) && k !== "offline")
       .map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>");
-    const actions = d.self ? "" :
+    const actions = d.self || d.gateway ? "" :
       `<button data-rename="${esc(d.mac)}">Rename</button> ` +
       (routerOn ? `<button data-${isBlocked ? "unblock" : "block"}="${esc(d.mac)}">${isBlocked ? "Unblock" : "Block"}</button>` : "");
     return `<tr><td>${esc(d.name) || '<span class=muted>Unknown</span>'}</td><td class=mono>${esc(d.ip)}</td>

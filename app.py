@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -384,6 +385,10 @@ def lan_scan():
         list(pool.map(ping, net.hosts()))
     devices = [{"mac": my_mac, "ip": my_ip, "name": "This Mac", "self": True}]
     devices += [d for d in parse_arp(run(["arp", "-an"], timeout=10)) if ipaddress.ip_address(d["ip"]) in net]
+    gateway = re.search(r"gateway:\s*(\S+)", run(["route", "-n", "get", "default"], timeout=5))
+    for d in devices:
+        if gateway and d["ip"] == gateway.group(1):
+            d.update(name="Router", gateway=True)
     return devices
 
 
@@ -399,8 +404,9 @@ def parse_arp(text):
 # macOS hides other devices' hardware addresses (and shows 02:00:00:00:00:00
 # for our own) from apps without Local Network / Location access.
 MASKED_MAC = "02:00:00:00:00:00"
-SCAN_HINT = ("macOS is hiding other devices from this app. Allow it in System Settings → "
-             "Privacy & Security → Local Network (Terminal or Python), then restart the app. "
+APPLE_PYTHON = "/usr/bin/python3"
+SCAN_HINT = ("macOS is hiding other devices from this copy of Python. Start HomeBase with Apple's Python "
+             f"instead: double-click start.command, or run {APPLE_PYTHON} app.py. "
              "Logging in to the router also lists devices.")
 
 
@@ -573,7 +579,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             entry["ip"] = entry.get("ip") or d["ip"]
             entry["name"] = entry.get("name") or d["name"]
             entry["online"] = True
-            entry["self"] = d.get("self", False)
+            entry["self"] = entry.get("self") or d.get("self", False)
+            if d.get("gateway"):
+                entry.update(gateway=True, name=entry.get("name") or "Router")
         names = load_names()
         for d in merged.values():
             d["private_mac"] = is_private_mac(d["mac"])
@@ -603,6 +611,9 @@ def main():
                 f"  kill $(lsof -tiTCP:{PORT} -sTCP:LISTEN)")
         raise
     print(f"HomeBase running at http://localhost:{PORT}  (Ctrl+C to stop)")
+    if own_addresses()[1] == MASKED_MAC:
+        print(f"Note: macOS hides other devices from this Python ({sys.executable}).\n"
+              f"      For the full device list, start HomeBase with: {APPLE_PYTHON} app.py")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

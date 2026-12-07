@@ -7,8 +7,10 @@ A small dashboard for the home fiber router (XPON ONT at 192.168.1.1). It runs o
 Double-click `start.command`, or run:
 
 ```
-python3 app.py
+/usr/bin/python3 app.py
 ```
+
+Use Apple's Python (`/usr/bin/python3`). macOS hides the other devices on the network from Homebrew's Python, so with that one the device list shows only this Mac. `start.command` picks Apple's Python for you.
 
 Then open http://localhost:8765.
 
@@ -23,4 +25,4 @@ Then open http://localhost:8765.
 
 On first login the app saves copies of the router's pages in `dumps/`. Those and `names.json` are ignored by git, since they hold your Wi-Fi and ISP settings.
 
-If the device list shows only this Mac, macOS is hiding the network from the app. Allow Terminal (or Python) under System Settings → Privacy & Security → Local Network, then restart the app.
+If the device list shows only this Mac, HomeBase is running on a Python that macOS hides the network from. Restart it with `/usr/bin/python3 app.py`.
